@@ -13,6 +13,8 @@ public:
 private:
     Response cpu() const;
     Response mem() const;
+    Response top(const Request& request) const;
+    void stream(const Request& request, const Send& send) const;
     Response notReady() const;
 
     Sampler sampler_;
