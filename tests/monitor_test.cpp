@@ -1,4 +1,5 @@
 #include <cmath>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -164,7 +165,10 @@ static void testTopAndMonitor() {
     double expected = 100.0 / GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
     double measured = -1;
     std::size_t row = frames[0].body.find(" " + std::to_string(pid) + " ");
-    if (row != std::string::npos) std::sscanf(frames[0].body.c_str() + row, "%*u %lf", &measured);
+    if (row != std::string::npos) {
+        std::istringstream columns(frames[0].body.substr(row));
+        columns >> pid >> measured;
+    }
     CHECK(std::fabs(measured - expected) <= 2);
     if (std::fabs(measured - expected) > 2) std::printf("  measured %.1f, expected %.1f\n", measured, expected);
 
