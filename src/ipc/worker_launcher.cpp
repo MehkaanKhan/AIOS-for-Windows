@@ -22,7 +22,7 @@ std::wstring workerPath() {
 
 }  // namespace
 
-Response startWorker(const std::wstring& pipeName) {
+Response startWorker(const std::wstring& pipeName, const std::wstring& logPath) {
     Response reply = askStatus(pipeName);
     if (reply.status == Status::Ok) {
         reply.message = "Already running. " + reply.message;
@@ -33,6 +33,7 @@ Response startWorker(const std::wstring& pipeName) {
     const std::wstring path = workerPath();
     std::wstring command = L"\"" + path + L"\"";
     if (pipeName != kPipeName) command += L" --pipe \"" + pipeName + L"\"";
+    if (!logPath.empty()) command += L" --log \"" + logPath + L"\"";
 
     // DETACHED_PROCESS: no console, so the worker survives when this window closes.
     // The full path is given, so Windows does not search other folders for aiosd.exe.

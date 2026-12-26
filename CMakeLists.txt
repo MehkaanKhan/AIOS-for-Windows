@@ -51,6 +51,7 @@ function(aios_test name)
 endfunction()
 
 aios_test(common_test aios_common)
+aios_test(logger_test aios_common)
 aios_test(message_test aios_ipc)
 aios_test(ipc_test aios_ipc)
 aios_test(process_test aios_process)

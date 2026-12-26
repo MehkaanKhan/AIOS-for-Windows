@@ -1,5 +1,6 @@
 // aiosd.exe, the background worker. Normally launched by "aios start".
 //   --pipe NAME   use another pipe name (for tests)
+//   --log FILE    use another log file (default: %LOCALAPPDATA%\AIOS\aios.log)
 #include <cstdio>
 #include <string>
 
@@ -18,16 +19,26 @@ BOOL WINAPI onConsoleEvent(DWORD) {
     return TRUE;
 }
 
+std::wstring defaultLogPath() {
+    wchar_t folder[MAX_PATH];
+    DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", folder, MAX_PATH);
+    if (length == 0 || length >= MAX_PATH) return L"aios.log";
+    return std::wstring(folder) + L"\\AIOS\\aios.log";
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
     WorkerOptions options;
+    options.logPath = defaultLogPath();
     for (int i = 1; i < argc; i += 2) {
         std::wstring name = argv[i];
         if (i + 1 < argc && name == L"--pipe") {
             options.pipeName = argv[i + 1];
+        } else if (i + 1 < argc && name == L"--log") {
+            options.logPath = argv[i + 1];
         } else {
-            std::fputs("usage: aiosd [--pipe NAME]\n", stderr);
+            std::fputs("usage: aiosd [--pipe NAME] [--log FILE]\n", stderr);
             return ERROR_INVALID_PARAMETER;
         }
     }
