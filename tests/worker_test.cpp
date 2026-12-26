@@ -5,6 +5,9 @@
 #include "ipc/worker_launcher.h"
 
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <thread>
 #include <vector>
 
@@ -13,9 +16,15 @@ namespace {
 const std::wstring kName =
     L"\\\\.\\pipe\\aios_worker_test_" + std::to_wstring(GetCurrentProcessId());
 
-Response call(const std::string& cmd) {
+const std::filesystem::path kLog =
+    std::filesystem::temp_directory_path() /
+    ("aios_worker_test_" + std::to_string(GetCurrentProcessId()) + ".log");
+
+Response start() { return startWorker(kName, kLog.wstring()); }
+
+Response call(const std::string& cmd, std::multimap<std::string, std::string> args = {}) {
     Response last;
-    sendRequest({cmd, {}}, [&](const Response& r) { last = r; return true; }, kName);
+    sendRequest({cmd, std::move(args)}, [&](const Response& r) { last = r; return true; }, kName);
     return last;
 }
 
@@ -27,14 +36,14 @@ DWORD pidFrom(const Response& response) {
 void lifecycle() {
     CHECK(call("status").code == ErrorCode::WorkerUnavailable);
 
-    Response first = startWorker(kName);
+    Response first = start();
     CHECK(first.status == Status::Ok);
     DWORD pid = pidFrom(first);
     CHECK(pid != 0 && pid != GetCurrentProcessId());
     Handle worker(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
     CHECK(worker);
 
-    CHECK(pidFrom(startWorker(kName)) == pid);  // a second start changes nothing
+    CHECK(pidFrom(start()) == pid);  // a second start changes nothing
 
     Response status = call("status");
     CHECK(status.status == Status::Ok && pidFrom(status) == pid);
@@ -66,12 +75,38 @@ void lifecycle() {
 void simultaneousStart() {
     DWORD pids[4] = {};
     std::vector<std::thread> threads;
-    for (DWORD& pid : pids) threads.emplace_back([&pid] { pid = pidFrom(startWorker(kName)); });
+    for (DWORD& pid : pids) threads.emplace_back([&pid] { pid = pidFrom(start()); });
     for (auto& thread : threads) thread.join();
     for (DWORD pid : pids) CHECK(pid != 0 && pid == pids[0]);
     Handle worker(OpenProcess(SYNCHRONIZE, FALSE, pids[0]));
     CHECK(call("stop").status == Status::Ok);
     CHECK(worker && WaitForSingleObject(worker.get(), 2000) == WAIT_OBJECT_0);
+}
+
+// Every action must be in the log after the worker has stopped, including the last ones.
+void logContents() {
+    std::filesystem::remove(kLog);
+    DWORD pid = pidFrom(start());
+    Handle worker(OpenProcess(SYNCHRONIZE, FALSE, pid));
+    CHECK(worker);
+    call("run", {{"program", "no-such-program.exe"}, {"arg", "secret"}});
+    // PID 0 is never a real target, so these requests cannot affect any process.
+    for (const char* cmd : {"kill", "suspend", "resume"}) call(cmd, {{"pid", "0"}});
+    call("priority", {{"pid", "0"}, {"level", "low"}});
+    call("nonsense");
+    call("stop");
+    CHECK(WaitForSingleObject(worker.get(), 2000) == WAIT_OBJECT_0);
+
+    std::ifstream file(kLog);
+    std::string log((std::istreambuf_iterator<char>(file)), {});
+    for (const char* expected :
+         {"worker started, pid=", "run program=no-such-program.exe -> ERR", "kill pid=0 -> ERR",
+          "suspend pid=0 -> ERR", "resume pid=0 -> ERR", "priority pid=0 level=low -> ERR",
+          "nonsense -> ERR UNKNOWN_COMMAND", "stop -> OK", "worker stopped"}) {
+        if (log.find(expected) == std::string::npos) std::printf("missing: %s\n", expected);
+        CHECK(log.find(expected) != std::string::npos);
+    }
+    CHECK(log.find("secret") == std::string::npos);
 }
 
 }  // namespace
@@ -80,5 +115,8 @@ int main() {
     lifecycle();
     lifecycle();  // a stopped worker can be started again
     simultaneousStart();
+    logContents();
+    std::error_code ignored;
+    std::filesystem::remove(kLog, ignored);
     return finish();
 }
