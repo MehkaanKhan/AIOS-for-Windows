@@ -5,6 +5,7 @@
 
 #include "check.h"
 #include "common/handle.h"
+#include "process/guard.h"
 #include "process/process_list.h"
 #include "process/process_manager.h"
 #include "process/system_info.h"
@@ -266,6 +267,62 @@ void testCommandLineQuoting() {
     CHECK(commandLine("a.exe", {""}) == L"a.exe \"\"");
 }
 
+// B3: kill asks first, refuses protected processes before opening them, and refuses a PID that
+// now belongs to a different process. Only test_child is ever actually killed.
+bool alive(const Child& c) { return WaitForSingleObject(c.process.get(), 0) == WAIT_TIMEOUT; }
+
+void testKillConfirmAndStale() {
+    Child child("sleep 20");
+    ProcessManager m;
+    std::string pid = std::to_string(child.pid);
+
+    Response ask = call(m, {"kill", {{"pid", pid}}});
+    CHECK(ask.status == Status::Confirm);
+    CHECK(ask.ctime != 0);
+    CHECK(alive(child));  // the first request changes nothing
+
+    Response stale = call(m, {"kill", {{"pid", pid}, {"confirm", "1"}, {"ctime", std::to_string(ask.ctime + 1)}}});
+    CHECK(stale.code == ErrorCode::StaleTarget);
+    CHECK(alive(child));
+
+    CHECK(call(m, {"kill", {{"pid", pid}, {"confirm", "1"}}}).code == ErrorCode::BadRequest);  // no ctime
+    CHECK(alive(child));
+
+    Response done = call(m, {"kill", {{"pid", pid}, {"confirm", "1"}, {"ctime", std::to_string(ask.ctime)}}});
+    CHECK(done.status == Status::Ok);
+    CHECK(WaitForSingleObject(child.process.get(), 5000) == WAIT_OBJECT_0);
+    DWORD code = 0;
+    GetExitCodeProcess(child.process.get(), &code);
+    CHECK(code == 1);
+}
+
+// These requests carry no confirm, so even a broken guard could not end anything: the worst
+// it could return is CONFIRM. PROTECTED proves the guard answered first.
+void testKillProtected() {
+    ProcessManager m;
+    for (const char* pid : {"0", "4"}) CHECK(call(m, {"kill", {{"pid", pid}}}).code == ErrorCode::Protected);
+    CHECK(call(m, {"kill", {{"pid", std::to_string(GetCurrentProcessId())}}}).code == ErrorCode::Protected);
+    // csrss and lsass refuse OpenProcess to normal users; PROTECTED (not ACCESS_DENIED) shows
+    // the guard ran before OpenProcess.
+    int checked = 0;
+    for (const ProcessEntry& e : listProcesses()) {
+        if (e.name == "csrss.exe" || e.name == "lsass.exe" || e.name == "winlogon.exe") {
+            CHECK(call(m, {"kill", {{"pid", std::to_string(e.pid)}}}).code == ErrorCode::Protected);
+            ++checked;
+        }
+    }
+    CHECK(checked >= 2);
+    CHECK(isCriticalName("CSRSS.EXE"));
+    CHECK(!isCriticalName("test_child.exe"));
+    CHECK(checkTarget(4).result == GuardResult::Protected);
+}
+
+void testKillErrors() {
+    ProcessManager m;
+    CHECK(call(m, {"kill", {}}).code == ErrorCode::BadRequest);
+    CHECK(call(m, {"kill", {{"pid", "4294967295"}}}).code == ErrorCode::NotFound);
+}
+
 }  // namespace
 
 int main() {
@@ -284,5 +341,8 @@ int main() {
     testRunErrors();
     testLongJobRow();
     testCommandLineQuoting();
+    testKillConfirmAndStale();
+    testKillProtected();
+    testKillErrors();
     return finish();
 }

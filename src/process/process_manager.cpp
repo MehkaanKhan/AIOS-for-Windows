@@ -1,6 +1,7 @@
 #include "process/process_manager.h"
 
 #include "process/process_list.h"
+#include "process/terminate.h"
 
 bool ProcessManager::canHandle(const Request& request) const {
     const std::string& c = request.cmd;
@@ -62,5 +63,6 @@ void ProcessManager::handle(const Request& request, const Send& send, HANDLE) {
     else if (c == "tree") send(tree(request));
     else if (c == "run") send(run(jobs_, request));
     else if (c == "jobs") send(jobsList(jobs_));
+    else if (c == "kill") send(killProcess(request));
     else send(Response::error(ErrorCode::NotReady, request.cmd + " is not implemented yet"));
 }
