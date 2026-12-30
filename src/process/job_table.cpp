@@ -1,6 +1,7 @@
 #include "process/job_table.h"
 
 #include <cstdio>
+#include <cwchar>
 
 #include "process/process_list.h"
 
@@ -34,6 +35,23 @@ std::wstring quote(const std::wstring& arg) {
     return out + L"\"";
 }
 
+// Full path of a program, found the way Windows searches (.exe is added if there is no
+// extension). Returns 0, or the Windows error code.
+DWORD findProgram(const std::wstring& program, std::wstring& path) {
+    DWORD size = SearchPathW(nullptr, program.c_str(), L".exe", 0, nullptr, nullptr);
+    if (size == 0) return GetLastError();
+    path.resize(size);
+    DWORD length = SearchPathW(nullptr, program.c_str(), L".exe", size, path.data(), nullptr);
+    if (length == 0) return GetLastError();
+    if (length >= size) return ERROR_FILE_NOT_FOUND;  // the search result changed in between
+    path.resize(length);
+    return 0;
+}
+
+bool isExe(const std::wstring& path) {
+    return path.size() > 4 && _wcsicmp(path.c_str() + path.size() - 4, L".exe") == 0;
+}
+
 std::string exitText(DWORD code) {
     char text[16];
     // NTSTATUS-style codes (0xC000013A when a console is closed) read better in hex.
@@ -50,12 +68,20 @@ std::wstring commandLine(const std::string& program, const std::vector<std::stri
 }
 
 Response JobTable::run(const std::string& program, const std::vector<std::string>& args) {
+    std::wstring path;
+    if (DWORD error = findProgram(widen(program), path)) {
+        return Response::error(ErrorCode::NotFound, "Program not found: " + program, error);
+    }
+    // CreateProcess would pass a .bat or .cmd file to cmd.exe, which reads its arguments as
+    // shell text. Only .exe files are started, so no input ever reaches a shell.
+    if (!isExe(path)) return Response::error(ErrorCode::BadRequest, "run starts only .exe files, not " + program);
+
     std::wstring line = commandLine(program, args);
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
     // CREATE_NO_WINDOW: console programs run in the background; GUI programs still open normally.
-    if (!CreateProcessW(nullptr, line.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED | CREATE_NO_WINDOW,
+    if (!CreateProcessW(path.c_str(), line.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED | CREATE_NO_WINDOW,
                         nullptr, nullptr, &si, &pi)) {
         DWORD error = GetLastError();
         if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
@@ -128,12 +154,11 @@ bool JobTable::withJob(DWORD pid, const std::function<void(HANDLE, bool&)>& fn) 
 
 std::string formatJobs(const std::vector<JobView>& jobs) {
     std::string out = "JOB     PID  STATE       EXIT  COMMAND\n";
-    char row[600];
+    char row[64];
     for (const JobView& j : jobs) {
         std::string exit = j.state == JobState::Exited ? exitText(j.exitCode) : "-";
-        std::snprintf(row, sizeof(row), "%3d %7lu  %-10s %5s  %s\n", j.id, j.pid, toString(j.state), exit.c_str(),
-                      j.command.c_str());
-        out += row;
+        std::snprintf(row, sizeof(row), "%3d %7lu  %-10s %5s  ", j.id, j.pid, toString(j.state), exit.c_str());
+        out += row + j.command + "\n";  // added separately, because a command can be of any length
     }
     return out;
 }
