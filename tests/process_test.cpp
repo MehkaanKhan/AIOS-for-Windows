@@ -5,6 +5,9 @@
 
 #include "check.h"
 #include "common/handle.h"
+#include "process/control.h"
+#include "process/guard.h"
+#include "process/lab_sched.h"
 #include "process/process_list.h"
 #include "process/process_manager.h"
 #include "process/system_info.h"
@@ -266,6 +269,159 @@ void testCommandLineQuoting() {
     CHECK(commandLine("a.exe", {""}) == L"a.exe \"\"");
 }
 
+// B3: kill asks first, refuses protected processes before opening them, and refuses a PID that
+// now belongs to a different process. Only test_child is ever actually killed.
+bool alive(const Child& c) { return WaitForSingleObject(c.process.get(), 0) == WAIT_TIMEOUT; }
+
+void testKillConfirmAndStale() {
+    Child child("sleep 20");
+    ProcessManager m;
+    std::string pid = std::to_string(child.pid);
+
+    Response ask = call(m, {"kill", {{"pid", pid}}});
+    CHECK(ask.status == Status::Confirm);
+    CHECK(ask.ctime != 0);
+    CHECK(alive(child));  // the first request changes nothing
+
+    Response stale = call(m, {"kill", {{"pid", pid}, {"confirm", "1"}, {"ctime", std::to_string(ask.ctime + 1)}}});
+    CHECK(stale.code == ErrorCode::StaleTarget);
+    CHECK(alive(child));
+
+    CHECK(call(m, {"kill", {{"pid", pid}, {"confirm", "1"}}}).code == ErrorCode::BadRequest);  // no ctime
+    CHECK(alive(child));
+
+    Response done = call(m, {"kill", {{"pid", pid}, {"confirm", "1"}, {"ctime", std::to_string(ask.ctime)}}});
+    CHECK(done.status == Status::Ok);
+    CHECK(WaitForSingleObject(child.process.get(), 5000) == WAIT_OBJECT_0);
+    DWORD code = 0;
+    GetExitCodeProcess(child.process.get(), &code);
+    CHECK(code == 1);
+}
+
+// These requests carry no confirm, so even a broken guard could not end anything: the worst
+// it could return is CONFIRM. PROTECTED proves the guard answered first.
+void testKillProtected() {
+    ProcessManager m;
+    for (const char* pid : {"0", "4"}) CHECK(call(m, {"kill", {{"pid", pid}}}).code == ErrorCode::Protected);
+    CHECK(call(m, {"kill", {{"pid", std::to_string(GetCurrentProcessId())}}}).code == ErrorCode::Protected);
+    // csrss and lsass refuse OpenProcess to normal users; PROTECTED (not ACCESS_DENIED) shows
+    // the guard ran before OpenProcess.
+    int checked = 0;
+    for (const ProcessEntry& e : listProcesses()) {
+        if (e.name == "csrss.exe" || e.name == "lsass.exe" || e.name == "winlogon.exe") {
+            CHECK(call(m, {"kill", {{"pid", std::to_string(e.pid)}}}).code == ErrorCode::Protected);
+            ++checked;
+        }
+    }
+    CHECK(checked >= 2);
+    CHECK(isCriticalName("CSRSS.EXE"));
+    CHECK(!isCriticalName("test_child.exe"));
+    CHECK(checkTarget(4).result == GuardResult::Protected);
+}
+
+void testKillErrors() {
+    ProcessManager m;
+    CHECK(call(m, {"kill", {}}).code == ErrorCode::BadRequest);
+    CHECK(call(m, {"kill", {{"pid", "4294967295"}}}).code == ErrorCode::NotFound);
+}
+
+// B4: suspend and resume only AIOS jobs; a suspended job gets no CPU time.
+unsigned long long processCpu(DWORD pid) {
+    Handle h(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+    FILETIME c, e, k, u;
+    if (!h || !GetProcessTimes(h.get(), &c, &e, &k, &u)) return 0;
+    auto t = [](const FILETIME& f) { return (static_cast<unsigned long long>(f.dwHighDateTime) << 32) | f.dwLowDateTime; };
+    return t(k) + t(u);
+}
+
+void testSuspendResume() {
+    ProcessManager m;
+    DWORD pid = pidFrom(call(m, runRequest({"spin", "15"})));
+    CHECK(pid != 0);
+    std::string p = std::to_string(pid);
+    Sleep(300);
+
+    CHECK(call(m, {"suspend", {{"pid", p}}}).status == Status::Ok);
+    CHECK(m.jobs().findByPid(pid)->state == JobState::Suspended);
+    CHECK(call(m, {"suspend", {{"pid", p}}}).code == ErrorCode::InvalidState);
+    unsigned long long before = processCpu(pid);
+    Sleep(800);
+    CHECK(processCpu(pid) == before);  // suspended: not one tick of CPU
+
+    CHECK(call(m, {"resume", {{"pid", p}}}).status == Status::Ok);
+    CHECK(m.jobs().findByPid(pid)->state == JobState::Running);
+    Sleep(500);
+    CHECK(processCpu(pid) > before);  // running again
+    CHECK(call(m, {"resume", {{"pid", p}}}).code == ErrorCode::InvalidState);
+
+    // Not started by AIOS: refused, even though it is a harmless test_child.
+    Child outsider("sleep 20");
+    CHECK(call(m, {"suspend", {{"pid", std::to_string(outsider.pid)}}}).code == ErrorCode::NotManaged);
+    CHECK(call(m, {"resume", {{"pid", std::to_string(outsider.pid)}}}).code == ErrorCode::NotManaged);
+    CHECK(call(m, {"suspend", {}}).code == ErrorCode::BadRequest);
+
+    Handle h(OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid));
+    if (h) {
+        TerminateProcess(h.get(), 0);
+        WaitForSingleObject(h.get(), 5000);
+    }
+    // It is still our job, but it has ended.
+    CHECK(call(m, {"suspend", {{"pid", p}}}).code == ErrorCode::InvalidState);
+    CHECK(call(m, {"resume", {{"pid", p}}}).code == ErrorCode::InvalidState);
+}
+
+// When the worker stops, a suspended job must continue instead of staying frozen.
+void testStopResumesJobs() {
+    ProcessManager m;
+    DWORD pid = pidFrom(call(m, runRequest({"spin", "15"})));
+    CHECK(pid != 0);
+    Sleep(300);
+    CHECK(call(m, {"suspend", {{"pid", std::to_string(pid)}}}).status == Status::Ok);
+    unsigned long long before = processCpu(pid);
+    m.stop();
+    CHECK(m.jobs().findByPid(pid)->state == JobState::Running);
+    Sleep(500);
+    CHECK(processCpu(pid) > before);
+
+    Handle h(OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid));
+    if (h) {
+        TerminateProcess(h.get(), 0);
+        WaitForSingleObject(h.get(), 5000);
+    }
+}
+
+// priority: confirmed like kill, read back after each change, no real-time.
+void testPriority() {
+    Child child("sleep 20");
+    ProcessManager m;
+    std::string pid = std::to_string(child.pid);
+    for (const char* level : {"below", "above", "idle", "normal"}) {
+        Response ask = call(m, {"priority", {{"pid", pid}, {"level", level}}});
+        CHECK(ask.status == Status::Confirm);
+        Response done = call(m, {"priority", {{"pid", pid}, {"level", level}, {"confirm", "1"}, {"ctime", std::to_string(ask.ctime)}}});
+        CHECK(done.status == Status::Ok);
+        CHECK(contains(done.message, std::string("is now ") + level + " (read back"));
+        CHECK(priorityName(GetPriorityClass(child.process.get())) == level);  // really changed
+    }
+    CHECK(call(m, {"priority", {{"pid", pid}, {"level", "realtime"}}}).code == ErrorCode::BadRequest);
+    CHECK(call(m, {"priority", {{"pid", pid}, {"level", "fast"}}}).code == ErrorCode::BadRequest);
+    CHECK(call(m, {"priority", {{"pid", "4"}, {"level", "high"}}}).code == ErrorCode::Protected);
+    Response stale = call(m, {"priority", {{"pid", pid}, {"level", "high"}, {"confirm", "1"}, {"ctime", "1"}}});
+    CHECK(stale.code == ErrorCode::StaleTarget);
+    CHECK(call(m, {"priority", {{"pid", pid}, {"level", "high"}, {"confirm", "1"}}}).code == ErrorCode::BadRequest);  // no ctime
+    CHECK(priorityName(GetPriorityClass(child.process.get())) == "normal");  // unchanged
+}
+
+// lab sched: equal priority shares one CPU 40-60%; unequal leaves the lower one under 10%.
+void testSchedLab() {
+    SchedResult r = runSchedLab(1500, nullptr);
+    CHECK(r.ok);
+    std::printf("lab sched: equal %.1f/%.1f, unequal %.1f/%.1f on CPU %d\n", r.equal.shareA, r.equal.shareB,
+                r.unequal.shareA, r.unequal.shareB, r.cpu);
+    CHECK(r.equal.shareA >= 40 && r.equal.shareA <= 60);
+    CHECK(r.unequal.shareB < 10);
+}
+
 }  // namespace
 
 int main() {
@@ -284,5 +440,12 @@ int main() {
     testRunErrors();
     testLongJobRow();
     testCommandLineQuoting();
+    testKillConfirmAndStale();
+    testKillProtected();
+    testKillErrors();
+    testSuspendResume();
+    testStopResumesJobs();
+    testPriority();
+    testSchedLab();
     return finish();
 }

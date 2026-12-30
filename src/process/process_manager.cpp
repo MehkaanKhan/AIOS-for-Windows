@@ -1,6 +1,11 @@
 #include "process/process_manager.h"
 
+#include "process/control.h"
+#include "process/lab_sched.h"
 #include "process/process_list.h"
+#include "process/terminate.h"
+
+void ProcessManager::stop() { resumeAllJobs(jobs_); }
 
 bool ProcessManager::canHandle(const Request& request) const {
     const std::string& c = request.cmd;
@@ -55,12 +60,17 @@ Response jobsList(JobTable& jobs) {
 
 }  // namespace
 
-void ProcessManager::handle(const Request& request, const Send& send, HANDLE) {
+void ProcessManager::handle(const Request& request, const Send& send, HANDLE stopEvent) {
     const std::string& c = request.cmd;
     if (c == "ps") send(ps());
     else if (c == "info") send(info(request));
     else if (c == "tree") send(tree(request));
     else if (c == "run") send(run(jobs_, request));
     else if (c == "jobs") send(jobsList(jobs_));
-    else send(Response::error(ErrorCode::NotReady, request.cmd + " is not implemented yet"));
+    else if (c == "kill") send(killProcess(request));
+    else if (c == "suspend") send(suspendJob(jobs_, request));
+    else if (c == "resume") send(resumeJob(jobs_, request));
+    else if (c == "priority") send(setPriority(request));
+    else if (c == "lab") send(labSched(send, stopEvent));
+    else send(Response::error(ErrorCode::UnknownCommand, "No process command " + c));
 }
