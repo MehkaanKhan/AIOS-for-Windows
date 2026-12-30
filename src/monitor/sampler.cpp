@@ -3,6 +3,7 @@
 #include <psapi.h>
 
 #include <algorithm>
+#include <utility>
 
 namespace {
 
@@ -56,12 +57,27 @@ void Sampler::run(HANDLE stopEvent) {
         // Read from Windows before taking the lock, so readers never wait for it.
         Sample sample;
         DWORD error = takeSample(sample);
-
-        std::lock_guard<std::mutex> lock(mutex_);
-        lastError_ = error;
-        if (error == 0) samples_.push(sample);
-        // The lock is released here. The wait below is both timer and shutdown check.
+        auto processes = std::make_shared<ProcessSnapshot>();
+        if (error == 0) error = takeProcessSnapshot(*processes);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            lastError_ = error;
+            if (error == 0) {
+                samples_.push(sample);
+                olderProcesses_ = std::exchange(newerProcesses_, std::move(processes));
+            }
+            ++round_;  // also after an error, so that waiting threads can report it
+        }
+        changed_.notify_all();
+        // This wait is both the timer and the shutdown check.
     } while (WaitForSingleObject(stopEvent, kPeriodMs) == WAIT_TIMEOUT);
+
+    // Wake the threads in waitForNext: a condition variable cannot wait for the stop event.
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stopped_ = true;
+    }
+    changed_.notify_all();
 }
 
 std::vector<Sample> Sampler::history() const {
@@ -75,4 +91,23 @@ std::vector<Sample> Sampler::history() const {
 DWORD Sampler::lastError() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return lastError_;
+}
+
+bool Sampler::latestProcesses(Snapshot& older, Snapshot& newer) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    older = olderProcesses_;
+    newer = newerProcesses_;
+    return older && newer;
+}
+
+unsigned long long Sampler::round() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return round_;
+}
+
+bool Sampler::waitForNext(unsigned long long& seen) const {
+    std::unique_lock<std::mutex> lock(mutex_);
+    changed_.wait(lock, [&] { return stopped_ || round_ > seen; });
+    seen = round_;
+    return !stopped_;
 }
