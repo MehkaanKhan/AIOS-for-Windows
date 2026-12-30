@@ -1,3 +1,4 @@
+#include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -243,6 +244,20 @@ void testRunErrors() {
     Response missing = call(m, {"run", {{"program", "C:\\no\\such\\program_aios.exe"}}});
     CHECK(missing.code == ErrorCode::NotFound);
     CHECK(missing.win32 != 0);
+
+    // A batch file would run through cmd.exe, so it is refused and never becomes a job.
+    { std::ofstream("aios_test.bat") << "@exit /b 9\n"; }
+    CHECK(call(m, {"run", {{"program", ".\\aios_test.bat"}}}).code == ErrorCode::BadRequest);
+    CHECK(m.jobs().list().empty());
+    DeleteFileA("aios_test.bat");
+}
+
+// A long command must not cut off its row, or the next job would land on the same line.
+void testLongJobRow() {
+    std::string command = "a.exe " + std::string(2000, 'x');
+    std::string table = formatJobs({{1, 100, 0, command, JobState::Running, 0}, {2, 104, 0, "b.exe", JobState::Running, 0}});
+    CHECK(contains(table, command + "\n"));
+    CHECK(contains(table, "\n  2     104  running"));
 }
 
 void testCommandLineQuoting() {
@@ -324,6 +339,7 @@ int main() {
     testExitCodeAlwaysRecorded();
     testConcurrentRuns();
     testRunErrors();
+    testLongJobRow();
     testCommandLineQuoting();
     testKillConfirmAndStale();
     testKillProtected();
