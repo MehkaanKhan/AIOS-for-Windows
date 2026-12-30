@@ -365,6 +365,29 @@ void testSuspendResume() {
         TerminateProcess(h.get(), 0);
         WaitForSingleObject(h.get(), 5000);
     }
+    // It is still our job, but it has ended.
+    CHECK(call(m, {"suspend", {{"pid", p}}}).code == ErrorCode::InvalidState);
+    CHECK(call(m, {"resume", {{"pid", p}}}).code == ErrorCode::InvalidState);
+}
+
+// When the worker stops, a suspended job must continue instead of staying frozen.
+void testStopResumesJobs() {
+    ProcessManager m;
+    DWORD pid = pidFrom(call(m, runRequest({"spin", "15"})));
+    CHECK(pid != 0);
+    Sleep(300);
+    CHECK(call(m, {"suspend", {{"pid", std::to_string(pid)}}}).status == Status::Ok);
+    unsigned long long before = processCpu(pid);
+    m.stop();
+    CHECK(m.jobs().findByPid(pid)->state == JobState::Running);
+    Sleep(500);
+    CHECK(processCpu(pid) > before);
+
+    Handle h(OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid));
+    if (h) {
+        TerminateProcess(h.get(), 0);
+        WaitForSingleObject(h.get(), 5000);
+    }
 }
 
 // priority: confirmed like kill, read back after each change, no real-time.
@@ -385,6 +408,7 @@ void testPriority() {
     CHECK(call(m, {"priority", {{"pid", "4"}, {"level", "high"}}}).code == ErrorCode::Protected);
     Response stale = call(m, {"priority", {{"pid", pid}, {"level", "high"}, {"confirm", "1"}, {"ctime", "1"}}});
     CHECK(stale.code == ErrorCode::StaleTarget);
+    CHECK(call(m, {"priority", {{"pid", pid}, {"level", "high"}, {"confirm", "1"}}}).code == ErrorCode::BadRequest);  // no ctime
     CHECK(priorityName(GetPriorityClass(child.process.get())) == "normal");  // unchanged
 }
 
@@ -420,6 +444,7 @@ int main() {
     testKillProtected();
     testKillErrors();
     testSuspendResume();
+    testStopResumesJobs();
     testPriority();
     testSchedLab();
     return finish();

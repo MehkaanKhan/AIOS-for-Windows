@@ -7,6 +7,9 @@
 Response suspendJob(JobTable& jobs, const Request& request);
 Response resumeJob(JobTable& jobs, const Request& request);
 
+// Called when the worker stops: nobody could resume these jobs afterwards.
+void resumeAllJobs(JobTable& jobs);
+
 // priority pid=N level=idle|below|normal|above|high, confirmed like kill. Real-time is not
 // offered: a busy real-time process can starve Windows' own input and disk threads.
 Response setPriority(const Request& request);

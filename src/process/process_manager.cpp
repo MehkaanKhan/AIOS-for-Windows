@@ -5,6 +5,8 @@
 #include "process/process_list.h"
 #include "process/terminate.h"
 
+void ProcessManager::stop() { resumeAllJobs(jobs_); }
+
 bool ProcessManager::canHandle(const Request& request) const {
     const std::string& c = request.cmd;
     return c == "ps" || c == "info" || c == "tree" || c == "run" || c == "jobs" || c == "kill" ||

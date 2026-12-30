@@ -55,8 +55,11 @@ Response changeJob(JobTable& jobs, const Request& request, bool suspend) {
                              std::to_string(threads) + " threads)");
     });
     if (!managed) {
+        if (jobs.findByPid(pid)) {  // our job, but it is no longer running
+            return Response::error(ErrorCode::InvalidState, "Job " + std::to_string(pid) + " has already ended");
+        }
         return Response::error(ErrorCode::NotManaged, "PID " + std::to_string(pid) +
-                                                          " is not a running AIOS job; only processes started with run can be " +
+                                                          " is not an AIOS job; only processes started with run can be " +
                                                           (suspend ? "suspended" : "resumed"));
     }
     return reply;
@@ -76,6 +79,15 @@ bool priorityClass(const std::string& level, DWORD& value) {
 
 Response suspendJob(JobTable& jobs, const Request& request) { return changeJob(jobs, request, true); }
 Response resumeJob(JobTable& jobs, const Request& request) { return changeJob(jobs, request, false); }
+
+void resumeAllJobs(JobTable& jobs) {
+    for (const JobView& job : jobs.list()) {
+        if (job.state != JobState::Suspended) continue;
+        jobs.withJob(job.pid, [&](HANDLE, bool& suspended) {
+            if (suspended && suspendThreads(job.pid, false) > 0) suspended = false;
+        });
+    }
+}
 
 Response setPriority(const Request& request) {
     DWORD pid = 0;
@@ -106,7 +118,11 @@ Response setPriority(const Request& request) {
     if (request.get("confirm") != "1") {
         return Response::confirm("Change " + guard.name + " (" + target + ") from " + now + " to " + level + "?", ctime);
     }
-    if (request.get("ctime") != std::to_string(ctime)) {
+    std::string agreed = request.get("ctime");
+    if (agreed.empty() || agreed.find_first_not_of("0123456789") != std::string::npos) {
+        return Response::error(ErrorCode::BadRequest, "A confirmed priority needs the ctime from the CONFIRM reply");
+    }
+    if (agreed != std::to_string(ctime)) {
         return Response::error(ErrorCode::StaleTarget, target + " is now a different process; nothing was changed");
     }
     if (!SetPriorityClass(process.get(), wanted)) {
