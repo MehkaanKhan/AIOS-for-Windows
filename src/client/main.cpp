@@ -8,9 +8,9 @@
 #include <vector>
 
 #include "client/parser.h"
-#include "common/handle.h"
 #include "common/types.h"
 #include "ipc/pipe_client.h"
+#include "ipc/worker_launcher.h"
 #include "monitor/lab_pagefault.h"
 
 namespace {
@@ -66,7 +66,6 @@ void print(const Response& r) {
         std::fprintf(stderr, "%s: %s", toString(r.code), r.message.c_str());
         if (r.win32 != 0) std::fprintf(stderr, " (Windows error %lu)", r.win32);
         std::fputc('\n', stderr);
-        if (r.code == ErrorCode::WorkerUnavailable) std::fputs("Start the worker with: aios start\n", stderr);
         if (!r.body.empty()) std::fputs(r.body.c_str(), stderr);
         return;
     }
@@ -134,49 +133,6 @@ int runOnWorker(Request request) {
     // Ctrl+C is the normal way to end monitor.
     if (interrupted) return request.cmd == "monitor" ? kSuccess : kCancelled;
     return exitCodeFor(reply);
-}
-
-bool workerIsRunning() {
-    bool running = false;
-    sendRequest({"status", {}}, [&](const Response& r) {
-        running = r.code != ErrorCode::WorkerUnavailable;
-        return true;
-    });
-    return running;
-}
-
-// Launches aiosd.exe from the folder of aios.exe and waits until it answers.
-Response startWorker() {
-    if (workerIsRunning()) return Response::ok("The worker is already running");
-
-    std::wstring path(32768, L'\0');  // the longest path Windows allows
-    path.resize(GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size())));
-    path = path.substr(0, path.find_last_of(L'\\') + 1) + L"aiosd.exe";
-    std::wstring command = L"\"" + path + L"\"";
-
-    STARTUPINFOW startup{};
-    startup.cb = sizeof(startup);
-    PROCESS_INFORMATION info{};
-    // Without our console, the worker outlives this terminal and does not receive its Ctrl+C.
-    if (!CreateProcessW(path.c_str(), command.data(), nullptr, nullptr, FALSE, DETACHED_PROCESS, nullptr,
-                        nullptr, &startup, &info)) {
-        DWORD error = GetLastError();
-        return Response::error(error == ERROR_FILE_NOT_FOUND ? ErrorCode::NotFound : ErrorCode::OsError,
-                               "Could not start aiosd.exe from the folder of aios.exe", error);
-    }
-    Handle process(info.hProcess);
-    Handle thread(info.hThread);
-    ULONGLONG end = GetTickCount64() + 5000;
-    while (GetTickCount64() < end) {
-        // This wait is the delay between attempts, and notices a worker that failed to start.
-        bool exited = WaitForSingleObject(process.get(), 100) == WAIT_OBJECT_0;
-        if (workerIsRunning()) {
-            return Response::ok(exited ? "The worker is already running"
-                                       : "Worker started, PID " + std::to_string(info.dwProcessId));
-        }
-        if (exited) return Response::error(ErrorCode::WorkerUnavailable, "aiosd.exe ended during start-up");
-    }
-    return Response::error(ErrorCode::Timeout, "The worker did not answer within 5 seconds");
 }
 
 int runCommand(const Request& request) {
