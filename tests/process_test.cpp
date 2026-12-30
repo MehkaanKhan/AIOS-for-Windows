@@ -1,4 +1,6 @@
 #include <string>
+#include <thread>
+#include <vector>
 
 #include "check.h"
 #include "common/handle.h"
@@ -154,6 +156,101 @@ void testWhoami() {
     CHECK(contains(me.body, "pid        " + std::to_string(GetCurrentProcessId())));
 }
 
+// B2: run a child, then jobs shows its state and exit code.
+Request runRequest(std::vector<std::string> args) {
+    Request r{"run", {{"program", TEST_CHILD}}};
+    for (const std::string& a : args) r.args.emplace("arg", a);
+    return r;
+}
+
+void waitForExit(ProcessManager& m, DWORD pid) {
+    for (int i = 0; i < 100; ++i) {
+        std::optional<JobView> job = m.jobs().findByPid(pid);
+        if (job && job->state == JobState::Exited) return;
+        Sleep(50);
+    }
+}
+
+DWORD pidFrom(const Response& r) {  // "Started job 1: ... (pid 1234)"
+    size_t at = r.message.rfind("(pid ");
+    return at == std::string::npos ? 0 : std::stoul(r.message.substr(at + 5));
+}
+
+void testRunAndJobs() {
+    ProcessManager m;
+    CHECK(call(m, {"jobs", {}}).message == "No jobs yet. Start one with run.");
+
+    Response started = call(m, runRequest({"exit", "7"}));
+    CHECK(started.status == Status::Ok);
+    DWORD pid = pidFrom(started);
+    CHECK(pid != 0);
+    waitForExit(m, pid);
+    std::optional<JobView> job = m.jobs().findByPid(pid);
+    CHECK(job && job->state == JobState::Exited && job->exitCode == 7);
+
+    Response sleeping = call(m, runRequest({"sleep", "20"}));
+    DWORD sleeper = pidFrom(sleeping);
+    Response jobs = call(m, {"jobs", {}});
+    CHECK(jobs.status == Status::Ok);
+    CHECK(contains(jobs.body, "exited          7"));
+    CHECK(contains(jobs.body, "running"));
+    std::optional<ProcessEntry> entry = findProcess(sleeper);
+    CHECK(entry && entry->ppid == GetCurrentProcessId());  // the job is our child
+
+    // Clean up: stop only the test_child we started.
+    Handle h(OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, sleeper));
+    if (h) {
+        TerminateProcess(h.get(), 0);
+        WaitForSingleObject(h.get(), 5000);
+    }
+}
+
+// The process is recorded before it may run, so even one that exits at once keeps its exit
+// code. Without CREATE_SUSPENDED some of these would finish before being recorded.
+void testExitCodeAlwaysRecorded() {
+    ProcessManager m;
+    std::vector<DWORD> pids;
+    for (int i = 0; i < 10; ++i) pids.push_back(pidFrom(call(m, runRequest({"exit", "3"}))));
+    for (DWORD pid : pids) {
+        waitForExit(m, pid);
+        std::optional<JobView> job = m.jobs().findByPid(pid);
+        CHECK(job && job->state == JobState::Exited && job->exitCode == 3);
+    }
+}
+
+// Several pipe threads run commands at once: the mutex keeps job ids unique and none lost.
+void testConcurrentRuns() {
+    ProcessManager m;
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([&] {
+            for (int i = 0; i < 3; ++i) {
+                call(m, runRequest({"exit", "0"}));
+                call(m, {"jobs", {}});
+            }
+        });
+    }
+    for (std::thread& t : threads) t.join();
+    std::vector<JobView> list = m.jobs().list();
+    CHECK(list.size() == 12);
+    for (size_t i = 0; i < list.size(); ++i) CHECK(list[i].id == static_cast<int>(i) + 1);
+}
+
+void testRunErrors() {
+    ProcessManager m;
+    CHECK(call(m, {"run", {}}).code == ErrorCode::BadRequest);
+    Response missing = call(m, {"run", {{"program", "C:\\no\\such\\program_aios.exe"}}});
+    CHECK(missing.code == ErrorCode::NotFound);
+    CHECK(missing.win32 != 0);
+}
+
+void testCommandLineQuoting() {
+    CHECK(commandLine("a.exe", {"x", "two words"}) == L"a.exe x \"two words\"");
+    CHECK(commandLine("a.exe", {"say \"hi\""}) == L"a.exe \"say \\\"hi\\\"\"");
+    CHECK(commandLine("a.exe", {"C:\\dir with space\\"}) == L"a.exe \"C:\\dir with space\\\\\"");
+    CHECK(commandLine("a.exe", {""}) == L"a.exe \"\"");
+}
+
 }  // namespace
 
 int main() {
@@ -166,5 +263,10 @@ int main() {
     testTreeFormat();
     testServices();
     testWhoami();
+    testRunAndJobs();
+    testExitCodeAlwaysRecorded();
+    testConcurrentRuns();
+    testRunErrors();
+    testCommandLineQuoting();
     return finish();
 }
