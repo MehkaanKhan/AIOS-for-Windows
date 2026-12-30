@@ -61,6 +61,15 @@ cmake --build build --config Debug
 ctest --test-dir build -C Debug --output-on-failure
 ```
 
+## Run
+
+| Program | What it is |
+|---|---|
+| `aios-ui.exe` | The command centre: a window that shows the processes of the PC and follows each command, step by step |
+| `aios.exe` | The command line. `aios help` lists the commands and `aios dashboard` opens the live view in the terminal |
+
+Both start the worker when needed. The steps they replay are recorded inside the worker, with real times.
+
 `build\Debug\aios_dev.exe` runs the process and monitor modules directly, without the named pipe. Example: `info pid=1234`.
 
 Tests may start, suspend or terminate only `test_child.exe`, never another process.

@@ -228,6 +228,27 @@ void Pipeline::update(double nowMs) {
     }
 }
 
+double Pipeline::progress(double nowMs) const {
+    if (!hasCurrent_ || finished_) return 1;
+    return std::clamp((nowMs - sceneStart_) / (duration() * 0.6), 0.0, 1.0);
+}
+
+bool Pipeline::travel(double nowMs, Travel& t) const {
+    double part = progress(nowMs);
+    if (!hasCurrent_ || scene_ == 0 || part >= 1) return false;
+    const Scene& now = current_.scenes[scene_];
+    t.from = column(current_.scenes[scene_ - 1].station);
+    t.to = column(now.station);
+    if (now.below) {  // replies and log lines always leave from the handler
+        t.from = current_.request ? column(Station::Handler) : column(Station::Parser);
+        if (now.label == "written") t.from = t.to;
+    }
+    t.below = now.below;
+    t.color = now.color;
+    t.part = part * part * (3 - 2 * part);  // slow start, slow end
+    return t.from != t.to;
+}
+
 void Pipeline::nextSpeed() { speed_ = (speed_ + 1) % 3; }
 const char* Pipeline::speedName() const { return kSpeedNames[speed_]; }
 
@@ -253,13 +274,12 @@ void Pipeline::draw(Screen& screen, const Rect& area, double nowMs) const {
 
     // What each station shows: the latest scene that touched it.
     const Scene* latest[kStations] = {};
-    double progress = 1;
+    const double progress = this->progress(nowMs);
     if (hasCurrent_) {
         for (std::size_t i = 0; i <= scene_; ++i) {
             const Scene& s = current_.scenes[i];
             if (i < scene_ || finished_ || nowMs - sceneStart_ > duration() * 0.5) latest[column(s.station)] = &s;
         }
-        progress = std::clamp((nowMs - sceneStart_) / (duration() * 0.6), 0.0, 1.0);
     }
     const Scene* now = hasCurrent_ && !finished_ ? &current_.scenes[scene_] : nullptr;
     double pulse = 0.5 + 0.5 * std::sin(nowMs / 140);
@@ -290,21 +310,13 @@ void Pipeline::draw(Screen& screen, const Rect& area, double nowMs) const {
     screen.text(center(6) - 4, lane, " log ", theme::kDim);
 
     // The moving packet with its tail.
-    if (now && scene_ > 0 && progress < 1) {
-        int from = column(current_.scenes[scene_ - 1].station), to = column(now->station);
-        if (now->below) {  // replies and log lines always leave from the handler
-            from = current_.request ? column(Station::Handler) : column(Station::Parser);
-            if (now->label == "written") from = to;
-        }
-        if (from != to) {
-            double eased = progress * progress * (3 - 2 * progress);
-            double a = center(from), b = center(to);
-            int row = now->below ? lane : top + 2;
-            for (int tail = 7; tail >= 0; --tail) {
-                double t = std::max(0.0, eased - tail * 0.02);
-                int x = static_cast<int>(std::lround(a + (b - a) * t));
-                screen.put(x, row, tail == 0 ? U'\u25CF' : U'\u2501', mix(now->color, theme::kPanel, tail / 8.0));
-            }
+    if (Travel move; travel(nowMs, move)) {
+        double from = center(move.from), to = center(move.to);
+        int row = move.below ? lane : top + 2;
+        for (int tail = 7; tail >= 0; --tail) {
+            double part = std::max(0.0, move.part - tail * 0.02);
+            int x = static_cast<int>(std::lround(from + (to - from) * part));
+            screen.put(x, row, tail == 0 ? U'\u25CF' : U'\u2501', mix(move.color, theme::kPanel, tail / 8.0));
         }
     }
 

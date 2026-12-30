@@ -54,6 +54,16 @@ public:
     void nextSpeed();
     const char* speedName() const;
 
+    // The packet on its way between two stations. Returns false while nothing moves.
+    struct Travel {
+        int from = 0, to = 0;
+        bool below = false;
+        double part = 0;  // 0 at the start, 1 at the end
+        Color color = 0;
+    };
+    bool travel(double nowMs, Travel& travel) const;
+    double progress(double nowMs) const;  // of the current scene; 1: arrived
+
     // The play on screen, or nullptr before the first one.
     const Play* current() const { return hasCurrent_ ? &current_ : nullptr; }
     std::size_t scene() const { return scene_; }

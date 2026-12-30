@@ -104,12 +104,14 @@ PipeServer::After Worker::dispatch(const Request& request, const Send& send) {
 }
 
 // Streams live data to the dashboard until it leaves or the worker stops. Each line of the
-// body starts with a letter: E = trace event, T = thread, S = value, P = process, J = job.
+// body starts with a letter: E = trace event, T = thread, S = value, P = busy process,
+// J = job, A = any process of the PC.
 void Worker::watch(const Send& send) {
     trace::RequestScope quiet(0);  // do not trace the stream itself
     trace::activity("feeds a dashboard");
     unsigned long long seq = trace::lastSeq();
     ULONGLONG nextSnapshot = 0;
+    unsigned long long snapshots = 0;
     do {
         Response update;
         update.status = Status::More;
@@ -119,7 +121,7 @@ void Worker::watch(const Send& send) {
         }
         ULONGLONG now = GetTickCount64();
         if (now >= nextSnapshot) {
-            update.body += snapshot();
+            update.body += snapshot(snapshots++ % 4 == 0);
             nextSnapshot = now + 500;
         }
         if (!update.body.empty() && !send(update)) return;
@@ -127,7 +129,7 @@ void Worker::watch(const Send& send) {
     send(Response::error(ErrorCode::ShuttingDown, "The worker is stopping"));
 }
 
-std::string Worker::snapshot() {
+std::string Worker::snapshot(bool everyProcess) {
     std::string text = "S pid " + std::to_string(GetCurrentProcessId()) +
                        "\nS uptime " + std::to_string((GetTickCount64() - started_) / 1000) +
                        "\nS clients " + std::to_string(server_.activeClients()) +
@@ -158,6 +160,7 @@ std::string Worker::snapshot() {
     text += "S cpu " + ask({"cpu", {}}).message + "\nS mem " + ask({"mem", {}}).message + "\n";
     addLines("P ", ask({"top", {{"count", "8"}}}).body);
     addLines("J ", ask({"jobs", {}}).body);
+    if (everyProcess) addLines("A ", ask({"ps", {}}).body);
     return text;
 }
 

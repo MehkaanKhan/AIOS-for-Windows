@@ -12,20 +12,6 @@ constexpr int kMinWidth = 110, kMinHeight = 28;
 constexpr std::size_t kMaxOutput = 2000;
 constexpr std::size_t kHistory = 120;
 
-std::string value(const DashboardState& s, const char* key, const char* fallback = "-") {
-    auto it = s.values.find(key);
-    return it == s.values.end() ? fallback : it->second;
-}
-
-// The number before the last % sign, or -1.
-double percentIn(const std::string& text) {
-    std::size_t end = text.rfind('%');
-    if (end == std::string::npos) return -1;
-    std::size_t start = end;
-    while (start > 0 && (std::isdigit(static_cast<unsigned char>(text[start - 1])) || text[start - 1] == '.')) --start;
-    return start == end ? -1 : std::strtod(text.c_str() + start, nullptr);
-}
-
 std::string fixed(const char* format, double number) {
     char text[32];
     std::snprintf(text, sizeof text, format, number);
@@ -48,10 +34,10 @@ void drawHeader(Screen& screen, const DashboardState& s, double nowMs) {
         return;
     }
     screen.text(x + 5, 0, "worker running", theme::kGreen);
-    long seconds = std::strtol(value(s, "uptime", "0").c_str(), nullptr, 10);
+    long seconds = std::strtol(valueOf(s, "uptime", "0").c_str(), nullptr, 10);
     char right[128];
-    std::snprintf(right, sizeof right, "PID %s   up %02ld:%02ld:%02ld   clients %s of 8   requests %s", value(s, "pid").c_str(),
-                  seconds / 3600, seconds / 60 % 60, seconds % 60, value(s, "clients").c_str(), value(s, "requests").c_str());
+    std::snprintf(right, sizeof right, "PID %s   up %02ld:%02ld:%02ld   clients %s of 8   requests %s", valueOf(s, "pid").c_str(),
+                  seconds / 3600, seconds / 60 % 60, seconds % 60, valueOf(s, "clients").c_str(), valueOf(s, "requests").c_str());
     screen.text(screen.width() - 2 - static_cast<int>(std::string(right).size()), 0, right, theme::kText);
 }
 
@@ -91,7 +77,7 @@ void drawThreads(Screen& screen, const Rect& r, const DashboardState& s) {
 void drawPerformance(Screen& screen, const Rect& r, const DashboardState& s) {
     screen.panel(r, "CPU AND MEMORY", theme::kGreen);
     int x = r.x + 2, width = r.width - 4, barWidth = width - 12;
-    double cpu = percentIn(value(s, "cpu")), mem = percentIn(value(s, "mem"));
+    double cpu = percentIn(valueOf(s, "cpu")), mem = percentIn(valueOf(s, "mem"));
     auto gauge = [&](int y, const char* name, double percent) {
         screen.text(x, y, name, theme::kText);
         screen.bar(x + 4, y, barWidth, std::max(percent, 0.0), theme::kGreen, theme::kRed);
@@ -109,7 +95,7 @@ void drawPerformance(Screen& screen, const Rect& r, const DashboardState& s) {
         }
     }
     gauge(r.y + r.height - 3, "RAM", mem);
-    std::string text = value(s, "mem", "");
+    std::string text = valueOf(s, "mem", "");
     std::size_t start = text.find(": ");
     if (start != std::string::npos) screen.text(x + 4, r.y + r.height - 2, text.substr(start + 2, text.find(" (") - start - 2), theme::kDim, width - 4);
 }
@@ -123,7 +109,8 @@ void drawProcesses(Screen& screen, const Rect& r, const DashboardState& s) {
         if (processRows == 0) break;
         std::istringstream in(line);  // PID, CPU %, working set, private, faults, name
         std::string pid, cpu, skip, name;
-        if (!(in >> pid >> cpu >> skip >> skip >> skip) || cpu == "-" || !std::isdigit(static_cast<unsigned char>(pid[0]))) continue;
+        if (!(in >> pid >> cpu >> skip >> skip >> skip) || !std::isdigit(static_cast<unsigned char>(pid[0])) ||
+            !std::isdigit(static_cast<unsigned char>(cpu[0]))) continue;  // no number yet, or the note under the table
         std::getline(in >> std::ws, name);
         double percent = std::strtod(cpu.c_str(), nullptr);
         bool wide = width >= 36;  // room for a small bar
@@ -155,34 +142,10 @@ void drawProcesses(Screen& screen, const Rect& r, const DashboardState& s) {
 
 void drawOutput(Screen& screen, const Rect& r, const DashboardState& s) {
     screen.panel(r, s.scroll > 0 ? "OUTPUT (scrolled, PgDn to return)" : "OUTPUT", theme::kCyan);
-    // Long lines continue on the next row. Built from the newest line back, until full.
-    struct Piece {
-        std::u32string text;
-        Color color;
-    };
-    std::vector<Piece> pieces;  // newest first
-    const std::size_t width = static_cast<std::size_t>(r.width - 4), rows = static_cast<std::size_t>(r.height - 2);
-    std::size_t skip = static_cast<std::size_t>(std::max(s.scroll, 0));
-    skip = std::min(skip, s.output.size() > rows ? s.output.size() - rows : 0);
-    for (std::size_t i = s.output.size() - skip; i-- > 0 && pieces.size() < rows;) {
-        std::u32string text = decodeUtf8(s.output[i].text);
-        std::vector<Piece> lines;
-        do {
-            std::size_t length = std::min(width, text.size());
-            if (length < text.size()) {  // break at a space, unless that leaves a very short row
-                std::size_t space = text.rfind(U' ', length);
-                if (space != std::u32string::npos && space > width / 2) length = space;
-            }
-            lines.push_back({text.substr(0, length), s.output[i].color});
-            text.erase(0, length);
-            if (!text.empty() && text[0] == U' ') text.erase(0, 1);
-        } while (!text.empty());
-        pieces.insert(pieces.end(), lines.rbegin(), lines.rend());
-    }
-    std::size_t count = std::min(rows, pieces.size());
-    for (std::size_t i = 0; i < count; ++i) {
-        int x = r.x + 2, y = r.y + static_cast<int>(count - i);
-        for (char32_t ch : pieces[i].text) screen.put(x++, y, ch, pieces[i].color);
+    if (r.width <= 4 || r.height <= 2) return;
+    std::vector<OutputLine> rows = visibleOutput(s, static_cast<std::size_t>(r.width - 4), static_cast<std::size_t>(r.height - 2));
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        screen.text(r.x + 2, r.y + static_cast<int>(rows.size() - i), rows[i].text, rows[i].color);
     }
 }
 
@@ -205,9 +168,49 @@ void drawPrompt(Screen& screen, const DashboardState& s, double nowMs) {
 
 }  // namespace
 
+std::string valueOf(const DashboardState& s, const char* key, const char* fallback) {
+    auto it = s.values.find(key);
+    return it == s.values.end() ? fallback : it->second;
+}
+
+double percentIn(const std::string& text) {
+    std::size_t end = text.rfind('%');
+    if (end == std::string::npos) return -1;
+    std::size_t start = end;
+    while (start > 0 && (std::isdigit(static_cast<unsigned char>(text[start - 1])) || text[start - 1] == '.')) --start;
+    return start == end ? -1 : std::strtod(text.c_str() + start, nullptr);
+}
+
+std::vector<OutputLine> visibleOutput(const DashboardState& s, std::size_t width, std::size_t rows) {
+    std::vector<OutputLine> result;
+    if (width == 0) return result;
+    std::size_t skip = static_cast<std::size_t>(std::max(s.scroll, 0));
+    skip = std::min(skip, s.output.size() > rows ? s.output.size() - rows : 0);
+    for (std::size_t i = s.output.size() - skip; i-- > 0 && result.size() < rows;) {
+        std::u32string text = decodeUtf8(s.output[i].text);
+        std::vector<OutputLine> lines;
+        do {
+            std::size_t length = std::min(width, text.size());
+            if (length < text.size()) {  // break at a space, unless that leaves a very short row
+                std::size_t space = text.rfind(U' ', length);
+                if (space != std::u32string::npos && space > width / 2) length = space;
+            }
+            OutputLine line{"", s.output[i].color};
+            for (std::size_t k = 0; k < length; ++k) appendUtf8(line.text, text[k]);
+            lines.push_back(std::move(line));
+            text.erase(0, length);
+            if (!text.empty() && text[0] == U' ') text.erase(0, 1);
+        } while (!text.empty());
+        result.insert(result.end(), lines.rbegin(), lines.rend());
+    }
+    if (result.size() > rows) result.resize(rows);
+    return result;
+}
+
 void applyUpdate(DashboardState& s, const std::string& body) {
     std::vector<ThreadInfo> threads;
     std::vector<std::string> processes, jobs;
+    std::vector<ProcessRow> all;
     bool snapshot = false;
     std::istringstream in(body);
     std::string line;
@@ -216,7 +219,13 @@ void applyUpdate(DashboardState& s, const std::string& body) {
         std::string rest = line.substr(2);
         if (line[0] == 'E') {
             TraceEvent event;
-            if (trace::fromLine(rest, event)) s.pipeline.add(event);
+            if (!trace::fromLine(rest, event)) continue;
+            s.pipeline.add(event);
+            if (event.step != Step::Reply || event.detail == "MORE") continue;
+            bool refused = event.detail.rfind("ERR", 0) == 0;
+            s.answers.push_back({GetTickCount64(), refused});
+            if (s.answers.size() > 1000) s.answers.pop_front();
+            ++(refused ? s.refused : s.answered);
         } else if (line[0] == 'S') {
             snapshot = true;
             std::size_t space = rest.find(' ');
@@ -231,8 +240,16 @@ void applyUpdate(DashboardState& s, const std::string& body) {
             processes.push_back(rest);
         } else if (line[0] == 'J') {
             jobs.push_back(rest);
+        } else if (line[0] == 'A') {
+            std::istringstream fields(rest);  // PID, parent, threads, name
+            ProcessRow p;
+            int count = 0;
+            if (!(fields >> p.pid >> p.parent >> count)) continue;
+            std::getline(fields >> std::ws, p.name);
+            all.push_back(std::move(p));
         }
     }
+    if (!all.empty()) s.all = std::move(all);
     if (!snapshot) return;
     s.threads = std::move(threads);
     s.processes = std::move(processes);

@@ -26,7 +26,7 @@ private:
     PipeServer::After dispatch(const Request& request, const Send& send);
     Response status() const;
     void watch(const Send& send);
-    std::string snapshot();
+    std::string snapshot(bool everyProcess);
 
     std::vector<IModule*> modules_;
     WorkerOptions options_;
