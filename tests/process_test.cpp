@@ -192,7 +192,7 @@ void testRunAndJobs() {
     DWORD sleeper = pidFrom(sleeping);
     Response jobs = call(m, {"jobs", {}});
     CHECK(jobs.status == Status::Ok);
-    CHECK(contains(jobs.body, "exited          7"));
+    CHECK(contains(jobs.body, "exited         7"));  // state column, then the exit code
     CHECK(contains(jobs.body, "running"));
     std::optional<ProcessEntry> entry = findProcess(sleeper);
     CHECK(entry && entry->ppid == GetCurrentProcessId());  // the job is our child
