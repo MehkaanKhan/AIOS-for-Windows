@@ -30,11 +30,16 @@ public:
 private:
     void run();
 
+    struct Line {
+        std::string text;
+        unsigned long long request;  // for the trace; 0 if it belongs to no request
+    };
+
     std::wstring path_;
     std::mutex mutex_;  // log_mutex in the design; protects queue_ and stopping_
     std::condition_variable notEmpty_;
     std::condition_variable notFull_;
-    std::deque<std::string> queue_;
+    std::deque<Line> queue_;
     bool stopping_ = false;
     std::atomic<unsigned long long> dropped_{0};
     std::thread thread_;

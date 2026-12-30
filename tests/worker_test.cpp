@@ -109,9 +109,57 @@ void logContents() {
     CHECK(log.find("secret") == std::string::npos);
 }
 
+// The dashboard's stream shows the real steps of another client's request, in order.
+void watchStream() {
+    DWORD pid = pidFrom(start());
+    Handle worker(OpenProcess(SYNCHRONIZE, FALSE, pid));
+    std::string stream;
+    bool asked = false;
+    ULONGLONG end = GetTickCount64() + 5000;
+    sendRequest({"watch", {}}, [&](const Response& r) {
+        CHECK(r.status == Status::More);
+        stream += r.body;
+        if (!asked) {
+            asked = true;
+            CHECK(call("kill", {{"pid", "4"}}).code == ErrorCode::Protected);
+        }
+        // Stop when the logger has written the line and the handler has ended.
+        bool complete = stream.find(" written ") != std::string::npos && stream.find(" close ") != std::string::npos;
+        return !complete && GetTickCount64() < end;
+    }, kName);
+    std::size_t at = 0;
+    for (const char* step : {" accept ", " thread ", " read ", " decode ", " dispatch ", " reply ", " log "}) {
+        std::size_t found = stream.find(step, at);
+        CHECK(found != std::string::npos);
+        if (found == std::string::npos) std::printf("missing step: %s\n", step);
+        else at = found;
+    }
+    CHECK(stream.find(" written ") != std::string::npos);
+    CHECK(stream.find("ERR PROTECTED") != std::string::npos);
+    CHECK(stream.find("OpenProcess") == std::string::npos);  // the guard answered first
+    for (const char* role : {" main ", " listener ", " handler ", " sampler ", " logger "}) {
+        CHECK(stream.find(role) != std::string::npos);
+    }
+
+    // A dashboard that stays connected must not prevent a stop.
+    Response last;
+    bool stopped = false;
+    sendRequest({"watch", {}}, [&](const Response& r) {
+        last = r;
+        if (!stopped) {
+            stopped = true;
+            CHECK(call("stop").status == Status::Ok);
+        }
+        return true;
+    }, kName);
+    CHECK(last.code == ErrorCode::ShuttingDown);
+    CHECK(WaitForSingleObject(worker.get(), 2000) == WAIT_OBJECT_0);
+}
+
 }  // namespace
 
 int main() {
+    watchStream();
     lifecycle();
     lifecycle();  // a stopped worker can be started again
     simultaneousStart();

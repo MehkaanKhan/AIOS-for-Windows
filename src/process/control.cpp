@@ -5,6 +5,7 @@
 #include <set>
 
 #include "common/handle.h"
+#include "common/trace.h"
 #include "process/guard.h"
 #include "process/process_list.h"
 
@@ -12,6 +13,7 @@ int suspendThreads(DWORD pid, bool suspend) {
     // Windows suspends threads, not processes: a process is suspended when all its threads are.
     // A second pass catches a thread the process created while the first pass was running.
     std::set<DWORD> done;
+    trace::call("CreateToolhelp32Snapshot");
     for (int pass = 0; pass < 2; ++pass) {
         Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0));
         if (!snapshot) break;
@@ -21,6 +23,7 @@ int suspendThreads(DWORD pid, bool suspend) {
             if (te.th32OwnerProcessID != pid || done.count(te.th32ThreadID)) continue;
             Handle thread(OpenThread(THREAD_SUSPEND_RESUME, FALSE, te.th32ThreadID));
             if (!thread) continue;
+            trace::call(suspend ? "SuspendThread" : "ResumeThread");
             DWORD result = suspend ? SuspendThread(thread.get()) : ResumeThread(thread.get());
             if (result != static_cast<DWORD>(-1)) done.insert(te.th32ThreadID);
         }
@@ -108,6 +111,7 @@ Response setPriority(const Request& request) {
         return Response::error(ErrorCode::Protected, "Will not change " + guard.name + " (" + target + "): " + guard.reason);
     }
 
+    trace::call("OpenProcess");
     Handle process(OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
     if (!process) {
         return Response::error(ErrorCode::AccessDenied, "Windows refused to let AIOS change " + guard.name, GetLastError());
@@ -125,10 +129,12 @@ Response setPriority(const Request& request) {
     if (agreed != std::to_string(ctime)) {
         return Response::error(ErrorCode::StaleTarget, target + " is now a different process; nothing was changed");
     }
+    trace::call("SetPriorityClass");
     if (!SetPriorityClass(process.get(), wanted)) {
         return Response::error(ErrorCode::AccessDenied, "Windows refused to change the priority of " + guard.name, GetLastError());
     }
     // Read it back rather than assume: Windows may grant a different class than asked for.
+    trace::call("GetPriorityClass");
     std::string result = priorityName(GetPriorityClass(process.get()));
     return Response::ok("Priority of " + guard.name + " (" + target + ") is now " + result + " (read back from Windows)");
 }

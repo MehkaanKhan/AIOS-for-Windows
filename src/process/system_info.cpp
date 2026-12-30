@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "common/handle.h"
+#include "common/trace.h"
 #include "process/process_list.h"
 
 bool SystemInfo::canHandle(const Request& request) const {
@@ -73,8 +74,10 @@ Response svc(const Request& request) {
     if (name.empty()) return Response::error(ErrorCode::BadRequest, "svc needs name=SERVICE, for example svc Spooler");
 
     // Connect and query only: AIOS never starts, stops or changes a service.
+    trace::call("OpenSCManagerW");
     ServiceHandle manager(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
     if (!manager) return Response::error(ErrorCode::OsError, "Could not open the service manager", GetLastError());
+    trace::call("OpenServiceW");
     ServiceHandle service(
         OpenServiceW(manager.get(), widen(name).c_str(), SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG));
     if (!service) {
@@ -88,6 +91,7 @@ Response svc(const Request& request) {
 
     SERVICE_STATUS_PROCESS status{};
     DWORD needed = 0;
+    trace::call("QueryServiceStatusEx");
     if (!QueryServiceStatusEx(service.get(), SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&status),
                               sizeof(status), &needed)) {
         return Response::error(ErrorCode::OsError, "Could not read the state of " + name, GetLastError());
@@ -115,11 +119,13 @@ Response svc(const Request& request) {
 // The worker's own access token: who it runs as, and with what rights.
 Response whoami() {
     HANDLE raw = nullptr;
+    trace::call("OpenProcessToken");
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw)) {
         return Response::error(ErrorCode::OsError, "Could not open the worker's access token", GetLastError());
     }
     Handle token(raw);
 
+    trace::call("GetTokenInformation");
     std::string user = "-";
     DWORD size = 0;
     GetTokenInformation(token.get(), TokenUser, nullptr, 0, &size);

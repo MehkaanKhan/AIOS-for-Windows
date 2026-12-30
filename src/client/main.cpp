@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "client/dashboard.h"
 #include "client/parser.h"
 #include "common/types.h"
 #include "ipc/pipe_client.h"
@@ -138,6 +139,7 @@ int runOnWorker(Request request) {
 int runCommand(const Request& request) {
     Response reply;
     if (request.cmd == "exit") return kSuccess;
+    if (request.cmd == "dashboard") return runDashboard();
     if (request.cmd == "help") reply = Response::ok("Commands:", helpText());
     else if (request.cmd == "start") reply = startWorker();
     else if (request.cmd == "lab" && request.get("name") == "pagefault") reply = labPageFault();
@@ -152,7 +154,7 @@ int syntaxError(const std::string& error) {
 }
 
 int runPrompt() {
-    std::puts("AIOS for Windows. Type help for the commands, exit to leave.");
+    std::puts("AIOS for Windows. Type help for the commands, dashboard for the live view, exit to leave.");
     std::string line;
     while (std::printf("aios> "), std::fflush(stdout), readLine(line)) {
         if (line.find_first_not_of(" \t") == std::string::npos) continue;

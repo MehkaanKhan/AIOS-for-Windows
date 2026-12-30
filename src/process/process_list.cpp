@@ -10,6 +10,7 @@
 #include <set>
 
 #include "common/handle.h"
+#include "common/trace.h"
 
 std::string narrow(const std::wstring& text) {
     if (text.empty()) return "";
@@ -43,6 +44,7 @@ bool parsePid(const std::string& text, DWORD& pid) {
 
 std::vector<ProcessEntry> listProcesses() {
     std::vector<ProcessEntry> list;
+    trace::call("CreateToolhelp32Snapshot");
     Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
     if (!snapshot) return list;
     PROCESSENTRY32W pe{};
@@ -121,6 +123,7 @@ std::optional<ProcessDetails> processDetails(DWORD pid) {
     d.entry = *entry;
 
     // The least access that still answers these questions. Anything it does not allow stays "-".
+    trace::call("OpenProcess");
     Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
     if (!process) return d;
 
@@ -131,6 +134,7 @@ std::optional<ProcessDetails> processDetails(DWORD pid) {
     d.user = tokenUser(process.get());
     d.priority = priorityName(GetPriorityClass(process.get()));
 
+    trace::call("GetProcessTimes");
     FILETIME created, exited, kernel, user;
     if (GetProcessTimes(process.get(), &created, &exited, &kernel, &user)) {
         d.ctime = ticks(created);
@@ -140,6 +144,7 @@ std::optional<ProcessDetails> processDetails(DWORD pid) {
         d.cpuTime = cpu;
     }
 
+    trace::call("GetProcessMemoryInfo");
     PROCESS_MEMORY_COUNTERS memory{};
     if (GetProcessMemoryInfo(process.get(), &memory, sizeof(memory))) {
         char mem[32];

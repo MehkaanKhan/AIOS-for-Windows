@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "common/handle.h"
+#include "common/trace.h"
 #include "process/guard.h"
 #include "process/process_list.h"
 
@@ -38,6 +39,7 @@ Response killProcess(const Request& request) {
     }
 
     // 2. Open with only the rights we need.
+    trace::call("OpenProcess");
     Handle process(OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid));
     if (!process) {
         DWORD error = GetLastError();
@@ -67,9 +69,11 @@ Response killProcess(const Request& request) {
     if (agreed != ctime) {
         return Response::error(ErrorCode::StaleTarget, target + " is now a different process; nothing was killed");
     }
+    trace::call("TerminateProcess");
     if (!TerminateProcess(process.get(), 1)) {
         return Response::error(ErrorCode::AccessDenied, "Windows refused to end " + guard.name, GetLastError());
     }
+    trace::call("WaitForSingleObject");
     WaitForSingleObject(process.get(), 5000);  // so ps and jobs no longer show it as running
     return Response::ok("Killed " + guard.name + " (" + target + ")");
 }

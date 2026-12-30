@@ -138,6 +138,7 @@ const Command kCommands[] = {
     {"lab", "sched|pagefault", "Run a scheduling or paging experiment", 1, 1, labArgs},
     {"svc", "NAME", "Show the state of a service", 1, 1, svcArgs},
     {"whoami", "", "Show the user and whether the worker is elevated", 0, 0, noArgs},
+    {"dashboard", "", "Open the live full-screen view", 0, 0, noArgs},
     {"start", "", "Start the worker", 0, 0, noArgs},
     {"status", "", "Show information about the worker", 0, 0, noArgs},
     {"stop", "", "Stop the worker", 0, 0, noArgs},

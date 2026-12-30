@@ -6,6 +6,7 @@
 #include <string>
 
 #include "common/handle.h"
+#include "common/trace.h"
 
 namespace {
 
@@ -39,6 +40,7 @@ const char* priorityWord(int p) {
 // priority, then started together, so neither gets a head start.
 bool phase(SchedPhase& p, int cpu, DWORD ms, HANDLE stopEvent, bool& stopped) {
     spinning = true;
+    trace::call("CreateThread");
     Handle a(CreateThread(nullptr, 0, spin, nullptr, CREATE_SUSPENDED, nullptr));
     Handle b(CreateThread(nullptr, 0, spin, nullptr, CREATE_SUSPENDED, nullptr));
     if (!a || !b) {
@@ -48,8 +50,10 @@ bool phase(SchedPhase& p, int cpu, DWORD ms, HANDLE stopEvent, bool& stopped) {
         return false;
     }
     DWORD_PTR mask = DWORD_PTR(1) << cpu;
+    trace::call("SetThreadAffinityMask");
     SetThreadAffinityMask(a.get(), mask);
     SetThreadAffinityMask(b.get(), mask);
+    trace::call("SetThreadPriority");
     SetThreadPriority(a.get(), p.priorityA);
     SetThreadPriority(b.get(), p.priorityB);
     ResumeThread(a.get());
@@ -62,6 +66,7 @@ bool phase(SchedPhase& p, int cpu, DWORD ms, HANDLE stopEvent, bool& stopped) {
     HANDLE both[] = {a.get(), b.get()};
     WaitForMultipleObjects(2, both, TRUE, 5000);
 
+    trace::call("GetThreadTimes");
     double ta = static_cast<double>(cpuTicks(a.get())), tb = static_cast<double>(cpuTicks(b.get()));
     if (ta + tb <= 0) return false;
     p.shareA = 100.0 * ta / (ta + tb);
