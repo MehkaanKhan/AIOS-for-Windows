@@ -2,6 +2,8 @@
 
 #include <utility>
 
+#include "common/trace.h"
+
 namespace {
 
 // One log line: the command, the arguments that identify its target, and the result.
@@ -33,6 +35,8 @@ Worker::Worker(std::vector<IModule*> modules, WorkerOptions options)
 
 DWORD Worker::run() {
     if (!stopEvent_) return ERROR_NOT_ENOUGH_MEMORY;
+    trace::ThreadRole role("main");
+    trace::activity("waits for stop event");
     // Owning the pipe name is what makes this the only worker, so do it first.
     if (DWORD error = server_.open()) return error;
 
@@ -76,6 +80,11 @@ PipeServer::After Worker::serve(const Request& request, const Send& send) {
 }
 
 PipeServer::After Worker::dispatch(const Request& request, const Send& send) {
+    trace::note(Step::Dispatch);
+    if (request.cmd == "watch") {
+        watch(send);
+        return PipeServer::After::Continue;
+    }
     if (request.cmd == "status") {
         send(status());
         return PipeServer::After::Continue;
@@ -92,6 +101,64 @@ PipeServer::After Worker::dispatch(const Request& request, const Send& send) {
     }
     send(Response::error(ErrorCode::UnknownCommand, "Unknown command: " + request.cmd));
     return PipeServer::After::Continue;
+}
+
+// Streams live data to the dashboard until it leaves or the worker stops. Each line of the
+// body starts with a letter: E = trace event, T = thread, S = value, P = process, J = job.
+void Worker::watch(const Send& send) {
+    trace::RequestScope quiet(0);  // do not trace the stream itself
+    trace::activity("feeds a dashboard");
+    unsigned long long seq = trace::lastSeq();
+    ULONGLONG nextSnapshot = 0;
+    do {
+        Response update;
+        update.status = Status::More;
+        for (const TraceEvent& event : trace::since(seq)) {
+            seq = event.seq;
+            update.body += "E " + trace::toLine(event) + "\n";
+        }
+        ULONGLONG now = GetTickCount64();
+        if (now >= nextSnapshot) {
+            update.body += snapshot();
+            nextSnapshot = now + 500;
+        }
+        if (!update.body.empty() && !send(update)) return;
+    } while (WaitForSingleObject(stopEvent_.get(), 50) == WAIT_TIMEOUT);
+    send(Response::error(ErrorCode::ShuttingDown, "The worker is stopping"));
+}
+
+std::string Worker::snapshot() {
+    std::string text = "S pid " + std::to_string(GetCurrentProcessId()) +
+                       "\nS uptime " + std::to_string((GetTickCount64() - started_) / 1000) +
+                       "\nS clients " + std::to_string(server_.activeClients()) +
+                       "\nS requests " + std::to_string(server_.requestsServed()) + "\n";
+    for (const ThreadInfo& t : trace::threads()) {
+        text += "T " + std::to_string(t.id) + " " + t.role + " " + std::to_string(t.cpuUs) + " " +
+                t.activity + "\n";
+    }
+    // The same answers that a user gets, so the modules need no extra code for the dashboard.
+    auto ask = [&](const Request& request) {
+        Response reply;
+        for (IModule* module : modules_) {
+            if (!module->canHandle(request)) continue;
+            module->handle(request, [&](const Response& r) { reply = r; return true; }, stopEvent_.get());
+            break;
+        }
+        return reply;
+    };
+    auto addLines = [&](const char* prefix, const std::string& body) {
+        std::size_t start = body.find('\n') + 1;  // skip the heading
+        while (start != 0 && start < body.size()) {
+            std::size_t end = body.find('\n', start);
+            if (end == std::string::npos) end = body.size();
+            text += prefix + body.substr(start, end - start) + "\n";
+            start = end + 1;
+        }
+    };
+    text += "S cpu " + ask({"cpu", {}}).message + "\nS mem " + ask({"mem", {}}).message + "\n";
+    addLines("P ", ask({"top", {{"count", "8"}}}).body);
+    addLines("J ", ask({"jobs", {}}).body);
+    return text;
 }
 
 Response Worker::status() const {

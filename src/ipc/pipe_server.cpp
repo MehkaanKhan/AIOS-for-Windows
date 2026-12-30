@@ -6,6 +6,7 @@
 #include <system_error>
 #include <vector>
 
+#include "common/trace.h"
 #include "ipc/message.h"
 
 namespace {
@@ -86,11 +87,13 @@ bool PipeServer::waitForSlot(DWORD timeoutMs) {
 
 // Listener thread. Only this thread uses the list of clients, so it needs no lock.
 void PipeServer::listen() {
+    trace::ThreadRole role("listener");
     std::list<Client> clients;
     Handle pipe = std::move(first_);
 
     while (WaitForSingleObject(stopEvent_, 0) == WAIT_TIMEOUT) {
         if (!pipe) {
+            trace::activity("waits for a free slot");
             if (!waitForSlot(INFINITE)) break;
             pipe = createInstance(false);
             if (!pipe) {  // for example out of memory: give the slot back, try again soon
@@ -99,8 +102,16 @@ void PipeServer::listen() {
                 continue;
             }
         }
+        trace::activity("waits for a client");
         DWORD error = connectClient(pipe.get(), stopEvent_);
         if (error == ERROR_OPERATION_ABORTED) break;
+        unsigned long long request = 0;
+        if (!error) {
+            ULONG pid = 0;
+            GetNamedPipeClientProcessId(pipe.get(), &pid);
+            request = trace::newRequest();
+            trace::noteFor(request, Step::Accept, std::to_string(pid));
+        }
 
         // Create the next instance before serving this one. Otherwise the pipe name
         // could disappear for a moment and a new client would find no worker.
@@ -113,7 +124,7 @@ void PipeServer::listen() {
             pipe.reset();
             ReleaseSemaphore(slots_.get(), 1, nullptr);
         } else {
-            addClient(clients, std::move(pipe));
+            addClient(clients, std::move(pipe), request);
         }
         pipe = std::move(next);
 
@@ -130,19 +141,23 @@ void PipeServer::listen() {
     for (Client& client : clients) client.thread.join();
 }
 
-void PipeServer::addClient(std::list<Client>& clients, Handle pipe) {
+void PipeServer::addClient(std::list<Client>& clients, Handle pipe, unsigned long long request) {
     clients.emplace_back();
     Client& client = clients.back();
     auto shared = std::make_shared<Handle>(std::move(pipe));
     ++activeClients_;
     try {
-        client.thread = std::thread([this, &client, shared] {
+        client.thread = std::thread([this, &client, shared, request] {
+            trace::ThreadRole role("handler");
+            trace::RequestScope scope(request);
+            trace::note(Step::Thread);
             serve(shared->get());
             // Close the instance before giving back the slot, so that the listener
             // never tries to create a ninth instance.
             shared->reset();
             --activeClients_;
             ReleaseSemaphore(slots_.get(), 1, nullptr);
+            trace::note(Step::Close);
             client.finished = true;
         });
     } catch (const std::system_error&) {  // Windows could not create a thread
@@ -159,13 +174,20 @@ void PipeServer::serve(HANDLE pipe) {
         for (const std::string& frame : encodeResponse(response)) {
             if (writeMessage(pipe, stopEvent_, options_.writeTimeoutMs, frame)) return false;
         }
+        std::string result = toString(response.status);
+        if (response.code != ErrorCode::Ok) result += std::string(" ") + toString(response.code);
+        trace::note(Step::Reply, result);
         return true;
     };
 
     After after = After::Continue;
     std::string text;
+    trace::activity("reads the request");
     DWORD error = readMessage(pipe, stopEvent_, options_.requestTimeoutMs, text);
     if (error && error != ERROR_BUFFER_OVERFLOW) return;  // silent, gone, or stopping
+
+    trace::note(Step::Read, std::to_string(text.size()));
+    trace::activity("handles a request");
 
     if (error) {
         send(Response::error(ErrorCode::TooLarge, "The request is larger than 64 KiB"));
@@ -177,6 +199,7 @@ void PipeServer::serve(HANDLE pipe) {
             send(Response::error(code, reason));
         } else {
             ++requestsServed_;
+            trace::note(Step::Decode, request.cmd);
             try {
                 after = handler_(request, send);
             } catch (const std::exception& e) {  // one bad request must not end the worker

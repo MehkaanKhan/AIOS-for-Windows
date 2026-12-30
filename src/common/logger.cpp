@@ -8,6 +8,8 @@
 #include <fstream>
 #include <utility>
 
+#include "common/trace.h"
+
 namespace {
 
 std::string timeStamp() {
@@ -40,7 +42,8 @@ void Logger::stop() {
 }
 
 void Logger::log(const std::string& text) {
-    std::string line = timeStamp() + "  " + text + "\n";
+    Line line{timeStamp() + "  " + text + "\n", trace::currentRequest()};
+    std::size_t length = 0;
     {
         std::unique_lock<std::mutex> lock(mutex_);
         // wait_for releases the mutex while it sleeps and checks the condition again
@@ -53,19 +56,23 @@ void Logger::log(const std::string& text) {
             return;
         }
         queue_.push_back(std::move(line));
+        length = queue_.size();
     }
+    trace::note(Step::Log, std::to_string(length));
     notEmpty_.notify_one();
 }
 
 // Logger thread.
 void Logger::run() {
+    trace::ThreadRole role("logger");
     std::error_code ignored;
     std::filesystem::path path(path_);
     std::filesystem::create_directories(path.parent_path(), ignored);
     std::ofstream file(path, std::ios::app | std::ios::binary);
 
     for (;;) {
-        std::deque<std::string> batch;
+        std::deque<Line> batch;
+        trace::activity("waits for log lines");
         {
             std::unique_lock<std::mutex> lock(mutex_);
             notEmpty_.wait(lock, [this] { return !queue_.empty() || stopping_; });
@@ -74,11 +81,14 @@ void Logger::run() {
         }
         notFull_.notify_all();
         // The mutex is not held here, so producers can continue during the disk write.
-        for (const std::string& line : batch) file << line;
+        trace::activity("writes to disk");
+        for (const Line& line : batch) file << line.text;
         file.flush();
         if (!file) {  // for example a full disk: count the loss and try again next time
             dropped_ += batch.size();
             file.clear();
+        } else {
+            for (const Line& line : batch) trace::noteFor(line.request, Step::Written);
         }
     }
 }

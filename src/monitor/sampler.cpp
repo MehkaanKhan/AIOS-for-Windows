@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <utility>
 
+#include "common/trace.h"
+
 namespace {
 
 unsigned long long toNumber(const FILETIME& t) {
@@ -53,7 +55,9 @@ void Sampler::stop() {
 }
 
 void Sampler::run(HANDLE stopEvent) {
+    trace::ThreadRole role("sampler");
     do {
+        trace::activity("samples CPU and memory");
         // Read from Windows before taking the lock, so readers never wait for it.
         Sample sample;
         DWORD error = takeSample(sample);
@@ -69,6 +73,7 @@ void Sampler::run(HANDLE stopEvent) {
             ++round_;  // also after an error, so that waiting threads can report it
         }
         changed_.notify_all();
+        trace::activity("sleeps for 1 second");
         // This wait is both the timer and the shutdown check.
     } while (WaitForSingleObject(stopEvent, kPeriodMs) == WAIT_TIMEOUT);
 
@@ -83,6 +88,7 @@ void Sampler::run(HANDLE stopEvent) {
 std::vector<Sample> Sampler::history() const {
     std::vector<Sample> copy;
     copy.reserve(kCapacity);
+    trace::lock("ring buffer");
     std::lock_guard<std::mutex> lock(mutex_);
     for (std::size_t age = 0; age < samples_.size(); ++age) copy.push_back(samples_.fromNewest(age));
     return copy;
@@ -94,6 +100,7 @@ DWORD Sampler::lastError() const {
 }
 
 bool Sampler::latestProcesses(Snapshot& older, Snapshot& newer) const {
+    trace::lock("ring buffer");
     std::lock_guard<std::mutex> lock(mutex_);
     older = olderProcesses_;
     newer = newerProcesses_;

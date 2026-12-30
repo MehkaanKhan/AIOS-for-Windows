@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cwchar>
 
+#include "common/trace.h"
 #include "process/process_list.h"
 
 const char* toString(JobState state) {
@@ -81,6 +82,7 @@ Response JobTable::run(const std::string& program, const std::vector<std::string
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
     // CREATE_NO_WINDOW: console programs run in the background; GUI programs still open normally.
+    trace::call("CreateProcessW");
     if (!CreateProcessW(path.c_str(), line.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED | CREATE_NO_WINDOW,
                         nullptr, nullptr, &si, &pi)) {
         DWORD error = GetLastError();
@@ -96,6 +98,7 @@ Response JobTable::run(const std::string& program, const std::vector<std::string
 
     int id;
     {
+        trace::lock("job table");
         std::lock_guard<std::mutex> lock(mutex_);
         id = nextId_++;
         Job& job = jobs_[id];
@@ -106,8 +109,10 @@ Response JobTable::run(const std::string& program, const std::vector<std::string
     }
 
     // Only now may it run: it is already in the table.
+    trace::call("ResumeThread");
     if (ResumeThread(thread.get()) == static_cast<DWORD>(-1)) {
         DWORD error = GetLastError();
+        trace::lock("job table");
         std::lock_guard<std::mutex> lock(mutex_);
         TerminateProcess(jobs_[id].process.get(), 1);  // never leave it stuck suspended
         return Response::error(ErrorCode::OsError, "Started " + program + " but could not resume it", error);
@@ -126,6 +131,7 @@ JobView JobTable::view(int id, const Job& job) const {
 }
 
 std::vector<JobView> JobTable::list() {
+    trace::lock("job table");
     std::lock_guard<std::mutex> lock(mutex_);
     std::vector<JobView> out;
     for (const auto& [id, job] : jobs_) out.push_back(view(id, job));
@@ -133,6 +139,7 @@ std::vector<JobView> JobTable::list() {
 }
 
 std::optional<JobView> JobTable::findByPid(DWORD pid) {
+    trace::lock("job table");
     std::lock_guard<std::mutex> lock(mutex_);
     // Newest first: if an old job's PID was reused by a new job, the new one is meant.
     for (auto it = jobs_.rbegin(); it != jobs_.rend(); ++it) {
@@ -142,6 +149,7 @@ std::optional<JobView> JobTable::findByPid(DWORD pid) {
 }
 
 bool JobTable::withJob(DWORD pid, const std::function<void(HANDLE, bool&)>& fn) {
+    trace::lock("job table");
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto it = jobs_.rbegin(); it != jobs_.rend(); ++it) {
         if (it->second.pid == pid && WaitForSingleObject(it->second.process.get(), 0) == WAIT_TIMEOUT) {

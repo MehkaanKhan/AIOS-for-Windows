@@ -49,7 +49,7 @@ private:
     Handle createInstance(bool first);
     bool waitForSlot(DWORD timeoutMs);
     void listen();
-    void addClient(std::list<Client>& clients, Handle pipe);
+    void addClient(std::list<Client>& clients, Handle pipe, unsigned long long request);
     void serve(HANDLE pipe);
 
     HANDLE stopEvent_;
