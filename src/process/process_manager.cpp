@@ -38,6 +38,21 @@ Response tree(const Request& request) {
     return Response::ok(root ? "Process tree under " + std::to_string(root) : "Process tree", body);
 }
 
+Response run(JobTable& jobs, const Request& request) {
+    std::string program = request.get("program");
+    if (program.empty()) return Response::error(ErrorCode::BadRequest, "run needs program=NAME, then arg=... in order");
+    std::vector<std::string> args;
+    auto range = request.args.equal_range("arg");  // a multimap keeps repeated keys in order
+    for (auto it = range.first; it != range.second; ++it) args.push_back(it->second);
+    return jobs.run(program, args);
+}
+
+Response jobsList(JobTable& jobs) {
+    std::vector<JobView> list = jobs.list();
+    if (list.empty()) return Response::ok("No jobs yet. Start one with run.");
+    return Response::ok(std::to_string(list.size()) + " jobs", formatJobs(list));
+}
+
 }  // namespace
 
 void ProcessManager::handle(const Request& request, const Send& send, HANDLE) {
@@ -45,5 +60,7 @@ void ProcessManager::handle(const Request& request, const Send& send, HANDLE) {
     if (c == "ps") send(ps());
     else if (c == "info") send(info(request));
     else if (c == "tree") send(tree(request));
+    else if (c == "run") send(run(jobs_, request));
+    else if (c == "jobs") send(jobsList(jobs_));
     else send(Response::error(ErrorCode::NotReady, request.cmd + " is not implemented yet"));
 }
